@@ -11,3 +11,10 @@ desktop.ini
 .vscode/
 *.swp
 *~
+*.iso
+*.ova
+*.retry
+.vault_pass*
+*.vault-pass
+ansible.log
+.ansible/
