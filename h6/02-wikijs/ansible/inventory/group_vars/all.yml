@@ -1,0 +1,5 @@
+wikijs_version: "2.5.308"
+wikijs_user: wikijs
+wikijs_home: /opt/wikijs
+wikijs_port: 3000
+wikijs_db_name: wiki

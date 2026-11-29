@@ -1,0 +1,24 @@
+#cloud-config
+users:
+  - default
+  - name: ec2-user
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAaV76qyMWn55q3xxT4LSkGdkACFb/C1A0HjzDECTZPz dimi@VariaLP-Dimi
+
+write_files:
+  - path: /usr/local/bin/wikijs-pull
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      export ANSIBLE_HOST_PATTERN_MISMATCH=ignore
+      exec ansible-pull \
+        -U https://github.com/dimi-viitakoski/palvelinten-hallinta.git \
+        -C main \
+        -d /opt/ansible-pull \
+        -i h6/02-wikijs/ansible/inventory/local.ini \
+        "$@" \
+        h6/02-wikijs/ansible/site.yml
+
+runcmd:
+  - dnf install -y git ansible python3-boto3 python3-psycopg2
+  - /usr/local/bin/wikijs-pull
