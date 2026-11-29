@@ -1,0 +1,13 @@
+- hosts: all
+  become: true
+  tasks:
+    - name: hello
+      debug:
+        msg: "Hello from {{ inventory_hostname }}, groups={{ group_names }}, deploy_env={{ deploy_env }}"
+
+    - name: marker file
+      copy:
+        dest: /root/ansible-pull-test.txt
+        content: |
+          ansible-pull ran here, deploy_env={{ deploy_env }}
+        mode: "0644"
