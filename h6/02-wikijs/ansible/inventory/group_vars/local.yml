@@ -5,3 +5,5 @@ wikijs_db_user: wikijs
 wikijs_db_ssl: false
 wikijs_ha: false
 wikijs_db_password: "{{ lookup('password', '/etc/wikijs/db_password chars=ascii_letters,digits length=32') }}"
+wikijs_admin_password: "{{ lookup('password', '/etc/wikijs/admin_password chars=ascii_letters,digits length=24') }}"
+wikijs_site_url: "http://{{ ansible_default_ipv4.address }}:{{ wikijs_port }}"

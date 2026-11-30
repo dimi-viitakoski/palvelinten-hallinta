@@ -16,3 +16,4 @@
   roles:
     - nodejs
     - wikijs
+    - wikijs_setup

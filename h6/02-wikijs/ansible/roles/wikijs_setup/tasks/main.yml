@@ -1,0 +1,47 @@
+- name: check whether setup is done
+  community.postgresql.postgresql_query:
+    login_host: "{{ wikijs_db_host }}"
+    login_port: "{{ wikijs_db_port }}"
+    login_user: "{{ wikijs_db_user }}"
+    login_password: "{{ wikijs_db_password }}"
+    db: "{{ wikijs_db_name }}"
+    ssl_mode: "{{ 'verify-full' if wikijs_db_ssl else 'prefer' }}"
+    ca_cert: "{{ wikijs_db_ca if wikijs_db_ssl else omit }}"
+    query: SELECT count(*) AS n FROM settings
+  register: wikijs_settings
+  changed_when: false
+  no_log: true
+
+- name: setup wizard (only on empty db)
+  when: wikijs_settings.query_result[0].n | int == 0
+  block:
+    - name: submit setup wizard
+      uri:
+        url: "http://127.0.0.1:{{ wikijs_port }}/finalize"
+        method: POST
+        body_format: json
+        body:
+          adminEmail: "{{ wikijs_admin_email }}"
+          adminPassword: "{{ wikijs_admin_password }}"
+          adminPasswordConfirm: "{{ wikijs_admin_password }}"
+          siteUrl: "{{ wikijs_site_url }}"
+          telemetry: false
+        timeout: 120
+      register: wikijs_finalize
+      failed_when: not (wikijs_finalize.json.ok | default(false))
+      changed_when: true
+      no_log: true
+
+    - name: restart wikijs into normal mode
+      systemd:
+        name: wikijs
+        state: restarted
+
+    - name: wait and pray until wikijs responds
+      uri:
+        url: "http://127.0.0.1:{{ wikijs_port }}/"
+        status_code: [200, 301, 302]
+      register: wikijs_after_setup
+      until: wikijs_after_setup.status in [200, 301, 302]
+      retries: 60
+      delay: 5

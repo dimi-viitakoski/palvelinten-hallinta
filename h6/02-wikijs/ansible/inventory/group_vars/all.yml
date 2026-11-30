@@ -5,3 +5,4 @@ wikijs_port: 3000
 wikijs_db_name: wiki
 nodejs_package: nodejs22
 nodejs_bin: /usr/bin/node-22
+wikijs_admin_email: admin@example.com
