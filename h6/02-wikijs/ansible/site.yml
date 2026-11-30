@@ -10,3 +10,9 @@
   become: true
   roles:
     - postgresql
+
+- hosts: all
+  become: true
+  roles:
+    - nodejs
+
