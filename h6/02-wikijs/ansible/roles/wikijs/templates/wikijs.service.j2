@@ -1,0 +1,18 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Wiki.js
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ wikijs_user }}
+Group={{ wikijs_user }}
+WorkingDirectory={{ wikijs_home }}
+ExecStart={{ nodejs_bin }} server
+Restart=always
+RestartSec=10
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=multi-user.target

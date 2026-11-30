@@ -1,0 +1,20 @@
+# {{ ansible_managed }}
+port: {{ wikijs_port }}
+bindIP: 0.0.0.0
+db:
+  type: postgres
+  host: {{ wikijs_db_host | to_json }}
+  port: {{ wikijs_db_port }}
+  user: {{ wikijs_db_user | to_json }}
+  pass: {{ wikijs_db_password | to_json }}
+  db: {{ wikijs_db_name | to_json }}
+  ssl: {{ wikijs_db_ssl | lower }}
+{% if wikijs_db_ssl %}
+  sslOptions:
+    auto: false
+    rejectUnauthorized: true
+    ca: {{ wikijs_db_ca }}
+{% endif %}
+ha: {{ wikijs_ha | lower }}
+dataPath: ./data
+logLevel: info

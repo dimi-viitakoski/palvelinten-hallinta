@@ -1,0 +1,70 @@
+- name: archive tools
+  dnf:
+    name: tar
+    state: present
+
+- name: wikijs system user
+  user:
+    name: "{{ wikijs_user }}"
+    system: true
+    home: "{{ wikijs_home }}"
+    create_home: false
+    shell: /sbin/nologin
+
+- name: wikijs directory
+  file:
+    path: "{{ wikijs_home }}"
+    state: directory
+    owner: "{{ wikijs_user }}"
+    group: "{{ wikijs_user }}"
+    mode: "0755"
+
+- name: download wikijs release
+  get_url:
+    url: "https://github.com/requarks/wiki/releases/download/v{{ wikijs_version }}/wiki-js.tar.gz"
+    dest: "/opt/wiki-js-{{ wikijs_version }}.tar.gz"
+    mode: "0644"
+
+- name: extract wikijs
+  unarchive:
+    src: "/opt/wiki-js-{{ wikijs_version }}.tar.gz"
+    dest: "{{ wikijs_home }}"
+    remote_src: true
+    owner: "{{ wikijs_user }}"
+    group: "{{ wikijs_user }}"
+    creates: "{{ wikijs_home }}/package.json"
+
+- name: wikijs configuration
+  template:
+    src: config.yml.j2
+    dest: "{{ wikijs_home }}/config.yml"
+    owner: "{{ wikijs_user }}"
+    group: "{{ wikijs_user }}"
+    mode: "0600"
+  no_log: true
+  notify: restart wikijs
+
+- name: wikijs systemd unit
+  template:
+    src: wikijs.service.j2
+    dest: /etc/systemd/system/wikijs.service
+    mode: "0644"
+  notify: restart wikijs
+
+- name: apply pending restarts
+  meta: flush_handlers
+
+- name: wikijs service
+  service:
+    name: wikijs
+    state: started
+    enabled: true
+
+- name: wait and pray until wikijs responds
+  uri:
+    url: "http://127.0.0.1:{{ wikijs_port }}/"
+    status_code: [200, 301, 302]
+  register: wikijs_ready
+  until: wikijs_ready.status in [200, 301, 302]
+  retries: 60
+  delay: 5
