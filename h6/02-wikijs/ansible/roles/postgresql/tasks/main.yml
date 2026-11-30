@@ -1,0 +1,37 @@
+- name: install postgresql
+  dnf:
+    name: postgresql16-server
+    state: present
+
+- name: initialize database cluster
+  command: postgresql-setup --initdb
+  args:
+    creates: /var/lib/pgsql/data/PG_VERSION
+
+- name: client authentication rules
+  copy:
+    src: pg_hba.conf
+    dest: /var/lib/pgsql/data/pg_hba.conf
+    owner: postgres
+    group: postgres
+    mode: "0600"
+  notify: reload postgresql
+
+- name: postgresql service
+  service:
+    name: postgresql
+    state: started
+    enabled: true
+
+- name: wikijs database user
+  become_user: postgres
+  community.postgresql.postgresql_user:
+    name: "{{ wikijs_db_user }}"
+    password: "{{ wikijs_db_password }}"
+  no_log: true
+
+- name: wikijs database
+  become_user: postgres
+  community.postgresql.postgresql_db:
+    name: "{{ wikijs_db_name }}"
+    owner: "{{ wikijs_db_user }}"

@@ -1,6 +1,12 @@
-- hosts: all
+# all.yml and local.yml load test 
+#- hosts: all
+#  become: true
+#  tasks:
+#    - name: test
+#      debug:
+#        msg: "wikijs-pull works, deploy_env={{ deploy_env }}, wikijs_version={{ wikijs_version }}"
+
+- hosts: local
   become: true
-  tasks:
-    - name: test
-      debug:
-        msg: "wikijs-pull works, deploy_env={{ deploy_env }}, wikijs_version={{ wikijs_version }}"
+  roles:
+    - postgresql
