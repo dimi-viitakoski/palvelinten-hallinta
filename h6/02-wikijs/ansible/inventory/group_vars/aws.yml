@@ -1,0 +1,10 @@
+deploy_env: aws
+wikijs_db_port: 5432
+wikijs_db_ssl: true
+wikijs_db_ca: /etc/pki/rds/global-bundle.pem
+wikijs_ha: true
+
+wikijs_db_secret: "{{ lookup('amazon.aws.secretsmanager_secret', wikijs_db_secret_arn, region=aws_region) | from_json }}"
+wikijs_db_user: "{{ wikijs_db_secret.username }}"
+wikijs_db_password: "{{ wikijs_db_secret.password }}"
+wikijs_admin_password: "{{ lookup('amazon.aws.secretsmanager_secret', wikijs_admin_secret_arn, region=aws_region) }}"

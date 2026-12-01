@@ -11,6 +11,11 @@
   roles:
     - postgresql
 
+- hosts: aws
+  become: true
+  roles:
+    - wikijs_aws
+
 - hosts: all
   become: true
   roles:

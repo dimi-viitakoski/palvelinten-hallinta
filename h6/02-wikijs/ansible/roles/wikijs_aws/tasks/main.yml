@@ -1,0 +1,11 @@
+- name: rds ca directory
+  file:
+    path: /etc/pki/rds
+    state: directory
+    mode: "0755"
+
+- name: rds ca bundle
+  get_url:
+    url: https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+    dest: "{{ wikijs_db_ca }}"
+    mode: "0644"
