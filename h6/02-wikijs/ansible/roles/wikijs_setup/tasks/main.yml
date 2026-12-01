@@ -83,3 +83,14 @@
 - name: wait for the other instance to finish setup           
   import_tasks: wait_for_setup.yml                            
   when: wikijs_lock_won is defined and not wikijs_lock_won
+
+- name: check whether wikijs is still in setup mode
+  uri:
+    url: "http://127.0.0.1:{{ wikijs_port }}/healthz"
+  register: wikijs_health
+  failed_when: false
+  changed_when: false
+
+- name: setup finished elsewhere, restart into normal mode
+  import_tasks: wait_for_setup.yml
+  when: not (wikijs_health.json.ok | default(false))
