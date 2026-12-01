@@ -12,8 +12,12 @@
   changed_when: false
   no_log: true
 
-- name: setup wizard (only on empty db)
-  when: wikijs_settings.query_result[0].n | int == 0
+- name: take the setup lock (only on empty db)     
+  import_tasks: lock.yml                                      
+  when: wikijs_settings.query_result[0].n | int == 0          
+
+- name: setup wizard (only on lock holder)
+  when: wikijs_lock_won | default(false)
   block:
     - name: submit setup wizard
       uri:
@@ -45,3 +49,37 @@
       until: wikijs_after_setup.status in [200, 301, 302]
       retries: 60
       delay: 5
+
+    - name: mark setup done                                  
+      community.postgresql.postgresql_query:
+        login_host: "{{ wikijs_db_host }}"
+        login_port: "{{ wikijs_db_port }}"
+        login_user: "{{ wikijs_db_user }}"
+        login_password: "{{ wikijs_db_password }}"
+        db: "{{ wikijs_db_name }}"
+        ssl_mode: "{{ 'verify-full' if wikijs_db_ssl else 'prefer' }}"
+        ca_cert: "{{ wikijs_db_ca if wikijs_db_ssl else omit }}"
+        query: UPDATE wikijs_bootstrap SET done = true WHERE id = 1
+      changed_when: true
+      no_log: true
+
+  rescue:
+    - name: release the setup lock
+      community.postgresql.postgresql_query:
+        login_host: "{{ wikijs_db_host }}"
+        login_port: "{{ wikijs_db_port }}"
+        login_user: "{{ wikijs_db_user }}"
+        login_password: "{{ wikijs_db_password }}"
+        db: "{{ wikijs_db_name }}"
+        ssl_mode: "{{ 'verify-full' if wikijs_db_ssl else 'prefer' }}"
+        ca_cert: "{{ wikijs_db_ca if wikijs_db_ssl else omit }}"
+        query: DELETE FROM wikijs_bootstrap WHERE id = 1
+      no_log: true
+
+    - name: stop here, setup failed
+      fail:
+        msg: "Wiki.js setup failed, lock released. Run wikijs-pull again."
+
+- name: wait for the other instance to finish setup           
+  import_tasks: wait_for_setup.yml                            
+  when: wikijs_lock_won is defined and not wikijs_lock_won

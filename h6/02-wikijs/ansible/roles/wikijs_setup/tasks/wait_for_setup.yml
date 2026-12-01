@@ -1,0 +1,30 @@
+- name: wait until setup is done
+  community.postgresql.postgresql_query:
+    login_host: "{{ wikijs_db_host }}"
+    login_port: "{{ wikijs_db_port }}"
+    login_user: "{{ wikijs_db_user }}"
+    login_password: "{{ wikijs_db_password }}"
+    db: "{{ wikijs_db_name }}"
+    ssl_mode: "{{ 'verify-full' if wikijs_db_ssl else 'prefer' }}"
+    ca_cert: "{{ wikijs_db_ca if wikijs_db_ssl else omit }}"
+    query: SELECT count(*) AS n FROM wikijs_bootstrap WHERE done
+  register: wikijs_done
+  until: wikijs_done.query_result[0].n | int > 0
+  retries: 60
+  delay: 5
+  changed_when: false
+  no_log: true
+
+- name: restart wikijs into normal mode
+  systemd:
+    name: wikijs
+    state: restarted
+
+- name: wait and pray until wikijs responds
+  uri:
+    url: "http://127.0.0.1:{{ wikijs_port }}/"
+    status_code: [200, 301, 302]
+  register: wikijs_follower_ready
+  until: wikijs_follower_ready.status in [200, 301, 302]
+  retries: 60
+  delay: 5

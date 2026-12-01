@@ -1,0 +1,34 @@
+- name: create setup lock table
+  community.postgresql.postgresql_query:
+    login_host: "{{ wikijs_db_host }}"
+    login_port: "{{ wikijs_db_port }}"
+    login_user: "{{ wikijs_db_user }}"
+    login_password: "{{ wikijs_db_password }}"
+    db: "{{ wikijs_db_name }}"
+    ssl_mode: "{{ 'verify-full' if wikijs_db_ssl else 'prefer' }}"
+    ca_cert: "{{ wikijs_db_ca if wikijs_db_ssl else omit }}"
+    query: CREATE TABLE IF NOT EXISTS wikijs_bootstrap (id int PRIMARY KEY, done boolean NOT NULL DEFAULT false)
+  register: wikijs_lock_table
+  until: wikijs_lock_table is succeeded
+  retries: 3
+  delay: 2
+  changed_when: false
+  no_log: true
+
+- name: try to take the setup lock
+  community.postgresql.postgresql_query:
+    login_host: "{{ wikijs_db_host }}"
+    login_port: "{{ wikijs_db_port }}"
+    login_user: "{{ wikijs_db_user }}"
+    login_password: "{{ wikijs_db_password }}"
+    db: "{{ wikijs_db_name }}"
+    ssl_mode: "{{ 'verify-full' if wikijs_db_ssl else 'prefer' }}"
+    ca_cert: "{{ wikijs_db_ca if wikijs_db_ssl else omit }}"
+    query: INSERT INTO wikijs_bootstrap (id) VALUES (1) ON CONFLICT DO NOTHING RETURNING id
+  register: wikijs_lock
+  changed_when: wikijs_lock.query_result | length > 0
+  no_log: true
+
+- name: remember whether we got the lock
+  set_fact:
+    wikijs_lock_won: "{{ wikijs_lock.query_result | length > 0 }}"
