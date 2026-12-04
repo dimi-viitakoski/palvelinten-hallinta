@@ -1,0 +1,1120 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Wiki.js target architecture v1.1.1 (Ansible bootstrap)
+
+# ---------------------------------------------------------------------------
+# Wiki.js target architecture v1.1.1
+# v1.1.0: instances configure themselves with ansible-pull (h6/02-wikijs/ansible)
+# v1.1.1: Ansible fix (restart wikijs stuck in setup mode)
+# Built in 5 cumulative stages (stages/01-05):
+#   01  Network  VPC, 6 subnets, IGW, 2 NAT gateways, 4 route tables, S3 endpoint
+#   02  Data     RDS PostgreSQL Multi-AZ
+#   03  App      launch template, Auto Scaling Group (Wiki.js)
+#   04  Web      ALB, target group, listener :80, target tracking
+#   05  Ops      budget -> SNS -> notifier Lambda
+#
+# Subnets (VPC 10.0.0.0/16)
+#   tier  AZ1           AZ2           route table        default route
+#   web   10.0.1.0/24   10.0.2.0/24   wikijs-public-rt   IGW
+#   app   10.0.11.0/24  10.0.12.0/24  wikijs-app-rt-azN  NAT in same AZ
+#   data  10.0.21.0/24  10.0.22.0/24  wikijs-data-rt     none (local only)
+# ---------------------------------------------------------------------------
+
+Parameters:
+  ImplementationTag:
+    Type: String
+    Default: wikijs-cloud-project
+    Description: Project/system this resource belongs to
+
+  TaskTag:
+    Type: String
+    Default: iac-deployment
+    Description: Task that created this resource
+
+  ResponsibleTag:
+    Type: String
+    Default: dimi-viitakoski
+    Description: Person responsible for this deployment
+
+  DeploymentTag:
+    Type: String
+    Default: sandbox
+    Description: Target environment
+
+  DbInstanceClass:
+    Type: String
+    Default: db.t3.small
+    Description: RDS instance class
+
+  DbEngineVersion:
+    Type: String
+    Default: "16"
+    Description: PostgreSQL major version (RDS selects the default minor)
+
+  DbName:
+    Type: String
+    Default: wiki
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9_]*$"
+    Description: Wiki.js database name (letters, digits, underscores)
+
+  DbMasterUsername:
+    Type: String
+    Default: wikijs_admin
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9_]*$"
+    Description: Master user (password is generated and stored by RDS in Secrets Manager)
+
+  DbAllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    Description: Storage in GB (gp3)
+
+  AppInstanceType:
+    Type: String
+    Default: t3.small
+    Description: Wiki.js instance type
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 AMI (SSM public parameter, resolved at deploy time)
+
+  WikiJsVersion:
+    Type: String
+    Default: 2.5.308
+    AllowedPattern: "^2\\.[0-9]+\\.[0-9]+$"
+    Description: Pinned Wiki.js release installed on every instance
+
+  AnsibleRef:
+    Type: String
+    Default: main
+    Description: Git branch, tag or commit of the Ansible repo used by ansible-pull
+
+  AppMinSize:
+    Type: Number
+    Default: 2
+    Description: Minimum instances
+
+  AppDesiredCapacity:
+    Type: Number
+    Default: 2
+    Description: Desired instances
+
+  AppMaxSize:
+    Type: Number
+    Default: 4
+    Description: Maximum instances
+
+  HealthCheckPath:
+    Type: String
+    Default: /healthz
+    Description: ALB health check path (/healthz fails without DB connection)
+
+  RequestsPerTargetPerMinute:
+    Type: Number
+    Default: 300
+    MinValue: 10
+    Description: Target tracking goal (ALB requests per instance per minute)
+
+  BudgetAmount:
+    Type: Number
+    Default: 20
+    Description: Monthly cost budget in USD (whole account, not just this stack)
+
+  BudgetThreshold:
+    Type: Number
+    Default: 80
+    Description: Alert threshold in percent of budget (actual spend)
+
+Resources:
+
+  # =========================================================================
+  # 01 NETWORK
+  # =========================================================================
+
+  # VPC 10.0.0.0/16
+  WikijsVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true            # needed for RDS endpoint and SSM DNS names
+      Tags:
+        - Key: Name
+          Value: wikijs-vpc
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # Public subnet AZ1 (ALB, NAT)
+  PublicSubnetAZ1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref WikijsVPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false          # no automatic public IPs
+      Tags:
+        - Key: Name
+          Value: wikijs-public-subnet-az1
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # Public subnet AZ2 (ALB, NAT)
+  PublicSubnetAZ2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref WikijsVPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false          # no automatic public IPs
+      Tags:
+        - Key: Name
+          Value: wikijs-public-subnet-az2
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # App subnet AZ1 (Wiki.js)
+  AppSubnetAZ1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref WikijsVPC
+      CidrBlock: 10.0.11.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: wikijs-app-subnet-az1
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # App subnet AZ2 (Wiki.js)
+  AppSubnetAZ2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref WikijsVPC
+      CidrBlock: 10.0.12.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: wikijs-app-subnet-az2
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # Data subnet AZ1 (RDS)
+  DataSubnetAZ1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref WikijsVPC
+      CidrBlock: 10.0.21.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: wikijs-data-subnet-az1
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # Data subnet AZ2 (RDS)
+  DataSubnetAZ2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref WikijsVPC
+      CidrBlock: 10.0.22.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: wikijs-data-subnet-az2
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # Internet gateway
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: wikijs-igw
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # Attach IGW to VPC
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref WikijsVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # Public route table
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref WikijsVPC
+      Tags:
+        - Key: Name
+          Value: wikijs-public-rt
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # Public default route -> IGW
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  # Public subnet AZ1 -> public route table
+  PublicSubnetAZ1RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetAZ1
+      RouteTableId: !Ref PublicRouteTable
+
+  # Public subnet AZ2 -> public route table
+  PublicSubnetAZ2RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetAZ2
+      RouteTableId: !Ref PublicRouteTable
+
+  # Elastic IP for NAT AZ1
+  NatEipAZ1:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: wikijs-nat-eip-az1
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # Elastic IP for NAT AZ2
+  NatEipAZ2:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: wikijs-nat-eip-az2
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # NAT gateway AZ1
+  NatGatewayAZ1:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEipAZ1.AllocationId
+      SubnetId: !Ref PublicSubnetAZ1
+      Tags:
+        - Key: Name
+          Value: wikijs-nat-az1
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # NAT gateway AZ2
+  NatGatewayAZ2:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEipAZ2.AllocationId
+      SubnetId: !Ref PublicSubnetAZ2
+      Tags:
+        - Key: Name
+          Value: wikijs-nat-az2
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # App route table AZ1
+  AppRouteTableAZ1:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref WikijsVPC
+      Tags:
+        - Key: Name
+          Value: wikijs-app-rt-az1
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # App AZ1 default route -> NAT AZ1
+  AppRouteAZ1:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref AppRouteTableAZ1
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGatewayAZ1
+
+  # App subnet AZ1 -> app route table AZ1
+  AppSubnetAZ1RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AppSubnetAZ1
+      RouteTableId: !Ref AppRouteTableAZ1
+
+  # App route table AZ2
+  AppRouteTableAZ2:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref WikijsVPC
+      Tags:
+        - Key: Name
+          Value: wikijs-app-rt-az2
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # App AZ2 default route -> NAT AZ2
+  AppRouteAZ2:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref AppRouteTableAZ2
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGatewayAZ2
+
+  # App subnet AZ2 -> app route table AZ2
+  AppSubnetAZ2RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AppSubnetAZ2
+      RouteTableId: !Ref AppRouteTableAZ2
+
+  # Data route table (local route only)
+  DataRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref WikijsVPC
+      Tags:
+        - Key: Name
+          Value: wikijs-data-rt
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # Data subnet AZ1 -> data route table
+  DataSubnetAZ1RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref DataSubnetAZ1
+      RouteTableId: !Ref DataRouteTable
+
+  # Data subnet AZ2 -> data route table
+  DataSubnetAZ2RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref DataSubnetAZ2
+      RouteTableId: !Ref DataRouteTable
+
+  # S3 gateway endpoint on the app route tables
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref WikijsVPC
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcEndpointType: Gateway         
+      RouteTableIds:
+        - !Ref AppRouteTableAZ1
+        - !Ref AppRouteTableAZ2
+
+  # =========================================================================
+  # 02 DATA
+  # =========================================================================
+
+  # DB security group (ingress: DbIngressFromApp, stage 03)
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: wikijs-db-sg
+      GroupDescription: Wiki.js data tier - PostgreSQL, reachable only from the app tier
+      VpcId: !Ref WikijsVPC
+      Tags:
+        - Key: Name
+          Value: wikijs-db-sg
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # DB subnet group: both data subnets
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: wikijs-db-subnet-group
+      DBSubnetGroupDescription: Wiki.js data subnets in both AZs (Multi-AZ primary + standby)
+      SubnetIds:
+        - !Ref DataSubnetAZ1
+        - !Ref DataSubnetAZ2
+      Tags:
+        - Key: Name
+          Value: wikijs-db-subnet-group
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # RDS PostgreSQL, Multi-AZ
+  WikijsDb:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete                # lab: no final snapshot
+    UpdateReplacePolicy: Delete           # lab: no snapshot on replacement
+    Properties:
+      DBInstanceIdentifier: wikijs-db
+      Engine: postgres
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !Ref DbInstanceClass
+      MultiAZ: true                       # synchronous standby in the second AZ
+      DBName: !Ref DbName
+      MasterUsername: !Ref DbMasterUsername
+      ManageMasterUserPassword: true      # RDS generates the password into Secrets Manager
+      AllocatedStorage: !Ref DbAllocatedStorage
+      StorageType: gp3
+      StorageEncrypted: true              # AWS-managed KMS key
+      PubliclyAccessible: false           # private IP only
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DbSecurityGroup
+      BackupRetentionPeriod: 7            # days of automated backups
+      DeleteAutomatedBackups: true        # backups removed with the instance
+      DeletionProtection: false           # lab
+      AutoMinorVersionUpgrade: true       # applied in the maintenance window
+      CopyTagsToSnapshot: true
+      Tags:
+        - Key: Name
+          Value: wikijs-db
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # =========================================================================
+  # 03 APP
+  # =========================================================================
+
+  # App security group (ingress: AppIngressFromAlb, stage 04)
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: wikijs-app-sg
+      GroupDescription: Wiki.js app tier - port 3000 from the ALB only, no other inbound
+      VpcId: !Ref WikijsVPC
+      Tags:
+        - Key: Name
+          Value: wikijs-app-sg
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # DB ingress: 5432 from app SG
+  DbIngressFromApp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt DbSecurityGroup.GroupId
+      Description: PostgreSQL from the Wiki.js app tier
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !GetAtt AppSecurityGroup.GroupId
+
+  # Wiki.js admin password (unnamed, so it can be replaced without a name clash)
+  WikijsAdminSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Wiki.js admin password, read by Ansible for the setup wizard
+      GenerateSecretString:
+        PasswordLength: 24
+        ExcludePunctuation: true          # letters and digits only
+      Tags:
+        - Key: Name
+          Value: wikijs-admin-secret
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # Launch template for Wiki.js instances
+  WikijsLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: wikijs-app-lt
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref AppInstanceType
+        IamInstanceProfile:
+          Name: LabInstanceProfile        # lab: LabRole
+        SecurityGroupIds:
+          - !GetAtt AppSecurityGroup.GroupId
+        Monitoring:
+          Enabled: false                  # basic monitoring
+        MetadataOptions:                  # instance metadata service (IMDS)
+          HttpTokens: required            # IMDSv2 only
+          HttpEndpoint: enabled           # IMDS on (instance ID, role credentials)
+          HttpPutResponseHopLimit: 1      # IMDS token usable on the instance only
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda         # AL2023 root volume
+            Ebs:
+              VolumeSize: 20
+              VolumeType: gp3
+              Encrypted: true             # at rest, AWS-managed KMS key
+              DeleteOnTermination: true   # volume removed with the instance
+        TagSpecifications:
+          - ResourceType: volume
+            Tags:
+              - Key: Name
+                Value: wikijs-app-root
+              - Key: implementation
+                Value: !Ref ImplementationTag
+              - Key: task
+                Value: !Ref TaskTag
+              - Key: responsible
+                Value: !Ref ResponsibleTag
+              - Key: deployment
+                Value: !Ref DeploymentTag
+        UserData:                         # ${Name} = template value, $NAME = shell variable
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euo pipefail
+
+            # Signal CloudFormation
+            TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+            INSTANCE_ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+            signal() {
+              aws cloudformation signal-resource --region ${AWS::Region} --stack-name ${AWS::StackName} \
+                --logical-resource-id WikijsAsg --unique-id "$INSTANCE_ID" --status "$1" || true
+            }
+            trap 'signal FAILURE' ERR
+
+            # 1. Tools for ansible-pull
+            dnf install -y git ansible python3-boto3 python3-psycopg2
+
+            # 2. Wrapper (values are filled by CFN, same command for the first run and manual reruns)
+            cat > /usr/local/bin/wikijs-pull <<'WRAPPER'
+            #!/bin/bash
+            export ANSIBLE_HOST_PATTERN_MISMATCH=ignore
+            exec ansible-pull \
+              -U https://github.com/dimi-viitakoski/palvelinten-hallinta.git \
+              -C ${AnsibleRef} \
+              -d /opt/ansible-pull \
+              -i h6/02-wikijs/ansible/inventory/aws.ini \
+              -e aws_region=${AWS::Region} \
+              -e wikijs_version=${WikiJsVersion} \
+              -e wikijs_db_host=${WikijsDb.Endpoint.Address} \
+              -e wikijs_db_name=${DbName} \
+              -e wikijs_db_secret_arn=${WikijsDb.MasterUserSecret.SecretArn} \
+              -e wikijs_admin_secret_arn=${WikijsAdminSecret} \
+              -e wikijs_site_url=http://${WikijsAlb.DNSName} \
+              "$@" \
+              h6/02-wikijs/ansible/site.yml
+            WRAPPER
+            chmod 0755 /usr/local/bin/wikijs-pull
+
+            # 3. First run (ansible installs and configures wikijs)
+            /usr/local/bin/wikijs-pull
+
+            # 4. ansible finished without errors = instance is ready!
+            signal SUCCESS
+
+  # Auto Scaling Group: Wiki.js across both app subnets
+  WikijsAsg:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn:
+      - AppRouteAZ1                       # NAT egress before bootstrap
+      - AppRouteAZ2
+      - DbIngressFromApp                  # DB reachable before Wiki.js starts
+    CreationPolicy:                       # wait for a SUCCESS signal from each instance
+      ResourceSignal:
+        Count: !Ref AppDesiredCapacity    # one signal per instance
+        Timeout: PT15M                    # 15 minutes
+    Properties:
+      AutoScalingGroupName: wikijs-app-asg
+      VPCZoneIdentifier:                  # spread across both app subnets
+        - !Ref AppSubnetAZ1
+        - !Ref AppSubnetAZ2
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WikijsLaunchTemplate
+        Version: !GetAtt WikijsLaunchTemplate.LatestVersionNumber  # newest launch template version
+      MinSize: !Ref AppMinSize
+      DesiredCapacity: !Ref AppDesiredCapacity
+      MaxSize: !Ref AppMaxSize
+      TargetGroupARNs:
+        - !Ref WikijsTargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 600         # seconds before health checks count
+      Tags:
+        - Key: Name
+          Value: wikijs-app
+          PropagateAtLaunch: true
+        - Key: implementation
+          Value: !Ref ImplementationTag
+          PropagateAtLaunch: true
+        - Key: task
+          Value: !Ref TaskTag
+          PropagateAtLaunch: true
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+          PropagateAtLaunch: true
+        - Key: deployment
+          Value: !Ref DeploymentTag
+          PropagateAtLaunch: true
+
+  # =========================================================================
+  # 04 WEB
+  # =========================================================================
+
+  # ALB security group: 80 in from internet, 3000 out to app SG
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: wikijs-alb-sg
+      GroupDescription: Wiki.js web tier - HTTP from the internet, forwards only to the app tier
+      VpcId: !Ref WikijsVPC
+      SecurityGroupIngress:
+        - Description: HTTP from the internet
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - Description: Forward to Wiki.js on the app tier
+          IpProtocol: tcp
+          FromPort: 3000
+          ToPort: 3000
+          DestinationSecurityGroupId: !GetAtt AppSecurityGroup.GroupId
+      Tags:
+        - Key: Name
+          Value: wikijs-alb-sg
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # App ingress: 3000 from ALB SG (separate resource avoids circular SG reference)
+  AppIngressFromAlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt AppSecurityGroup.GroupId
+      Description: Wiki.js from the ALB only
+      IpProtocol: tcp
+      FromPort: 3000
+      ToPort: 3000
+      SourceSecurityGroupId: !GetAtt AlbSecurityGroup.GroupId
+
+  # Application Load Balancer, internet-facing
+  WikijsAlb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: PublicRoute                # internet-facing ALB needs the IGW route
+    Properties:
+      Name: wikijs-alb
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      Subnets:
+        - !Ref PublicSubnetAZ1
+        - !Ref PublicSubnetAZ2
+      SecurityGroups:
+        - !GetAtt AlbSecurityGroup.GroupId
+      LoadBalancerAttributes:
+        - Key: deletion_protection.enabled
+          Value: "false"                  # lab
+        - Key: routing.http.drop_invalid_header_fields.enabled
+          Value: "true"
+      Tags:
+        - Key: Name
+          Value: wikijs-alb
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # Target group: Wiki.js :3000, health check on HealthCheckPath
+  WikijsTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: wikijs-app-tg
+      VpcId: !Ref WikijsVPC
+      TargetType: instance                # targets registered by instance ID
+      Protocol: HTTP
+      Port: 3000
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: !Ref HealthCheckPath
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2            # ~30 s to healthy
+      UnhealthyThresholdCount: 3          # ~45 s to unhealthy
+      Matcher:
+        HttpCode: 200-399                 # redirects count as healthy
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"                     # seconds to drain (default 300)
+      Tags:
+        - Key: Name
+          Value: wikijs-app-tg
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # Listener :80 -> target group
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref WikijsAlb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref WikijsTargetGroup
+
+  # Target tracking on ALB requests per target
+  RequestCountScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    DependsOn: HttpListener               # metric exists only once TG is attached to ALB
+    Properties:
+      AutoScalingGroupName: !Ref WikijsAsg
+      PolicyType: TargetTrackingScaling
+      EstimatedInstanceWarmup: 300        # seconds before a new instance counts in the metric
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ALBRequestCountPerTarget  # requests per target per minute
+          ResourceLabel: !Join
+            - "/"
+            - - !GetAtt WikijsAlb.LoadBalancerFullName
+              - !GetAtt WikijsTargetGroup.TargetGroupFullName
+        TargetValue: !Ref RequestsPerTargetPerMinute
+
+  # =========================================================================
+  # 05 OPS
+  # =========================================================================
+
+  # Notifier destination secret (unnamed, so it can be replaced without a name clash)
+  NotifierSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Wiki.js notifier destination (set post-deploy)
+      SecretString: '{"type":"ntfy","url":"REPLACE_VIA_put-secret-value"}'  # placeholder, set with put-secret-value
+      Tags:
+        - Key: Name
+          Value: wikijs-notifier-secret
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # Notifier Lambda: SNS -> ntfy / Telegram / Slack
+  NotifierFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: wikijs-notifier
+      Description: Relays SNS alerts to Telegram / ntfy / Slack (destination read from Secrets Manager)
+      Runtime: python3.12
+      Handler: index.handler              # <file>.<function> (ZipFile is saved as index.py)
+      Timeout: 15                         # seconds
+      MemorySize: 128                     # MB
+      Role: !Sub "arn:aws:iam::${AWS::AccountId}:role/LabRole"  # lab
+      Environment:
+        Variables:
+          SECRET_ID: !Ref NotifierSecret
+      Code:
+        ZipFile: |
+          import json, os, urllib.request
+          import boto3
+
+          sm = boto3.client("secretsmanager")
+
+          def message(event):
+              # SNS event
+              if isinstance(event, dict) and event.get("Records"):
+                  return "\n\n".join(
+                      "[ALERT] " + (r["Sns"].get("Subject") or "AWS alert") + "\n" + r["Sns"].get("Message", "")
+                      for r in event["Records"] if "Sns" in r)
+              # direct invoke: {"text": "..."}
+              if isinstance(event, dict) and event.get("text"):
+                  return event["text"]
+              return "wikijs-cloud-project: notifier is live."
+
+          def handler(event, context):
+              cfg = json.loads(sm.get_secret_value(SecretId=os.environ["SECRET_ID"])["SecretString"])
+              text, kind = message(event), cfg.get("type", "slack")
+              if kind == "ntfy":
+                  url, body, ctype = cfg["url"], text.encode(), "text/plain; charset=utf-8"
+              elif kind == "slack":
+                  url, body, ctype = cfg["webhook"], json.dumps({"text": text}).encode(), "application/json"
+              elif kind == "telegram":
+                  url = "https://api.telegram.org/bot" + cfg["token"] + "/sendMessage"
+                  body, ctype = json.dumps({"chat_id": cfg["chat_id"], "text": text}).encode(), "application/json"
+              else:
+                  raise ValueError("unknown notifier type: " + kind)
+              req = urllib.request.Request(url, data=body, headers={"Content-Type": ctype}, method="POST")
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  return {"type": kind, "status": resp.status}
+      Tags:
+        - Key: Name
+          Value: wikijs-notifier
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # SNS alert topic
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: wikijs-budget-alerts
+      Tags:
+        - Key: Name
+          Value: wikijs-budget-alerts
+        - Key: implementation
+          Value: !Ref ImplementationTag
+        - Key: task
+          Value: !Ref TaskTag
+        - Key: responsible
+          Value: !Ref ResponsibleTag
+        - Key: deployment
+          Value: !Ref DeploymentTag
+
+  # Topic policy: Budgets may publish
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref AlertTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowBudgetsPublish
+            Effect: Allow
+            Principal:
+              Service: budgets.amazonaws.com
+            Action: SNS:Publish
+            Resource: !Ref AlertTopic
+
+  # Subscription: alert topic -> notifier Lambda
+  NotifierSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: lambda
+      Endpoint: !GetAtt NotifierFunction.Arn
+
+  # Lambda permission: invoke from alert topic only
+  NotifierInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref NotifierFunction
+      Action: lambda:InvokeFunction
+      Principal: sns.amazonaws.com
+      SourceArn: !Ref AlertTopic          # this topic only
+
+  # Monthly cost budget -> alert topic
+  CostBudget:
+    Type: AWS::Budgets::Budget
+    DependsOn: AlertTopicPolicy           # Budgets checks publish permission at creation
+    Properties:
+      Budget:
+        BudgetName: wikijs-monthly-budget  # fixed: BudgetAmount change -> replacement -> name clash
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref BudgetAmount
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL      # actual spend, not forecast
+            ComparisonOperator: GREATER_THAN
+            Threshold: !Ref BudgetThreshold
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: SNS
+              Address: !Ref AlertTopic
+
+Outputs:
+  WikiUrl:
+    Description: Wiki URL (Site URL is set by Ansible during setup)
+    Value: !Sub "http://${WikijsAlb.DNSName}"
+
+  VpcId:
+    Description: wikijs-vpc ID
+    Value: !Ref WikijsVPC
+
+  PublicSubnetIds:
+    Description: Public subnets (ALB, NAT gateways)
+    Value: !Join [",", [!Ref PublicSubnetAZ1, !Ref PublicSubnetAZ2]]
+
+  AppSubnetIds:
+    Description: App subnets (Auto Scaling Group)
+    Value: !Join [",", [!Ref AppSubnetAZ1, !Ref AppSubnetAZ2]]
+
+  DataSubnetIds:
+    Description: Data subnets (DB subnet group)
+    Value: !Join [",", [!Ref DataSubnetAZ1, !Ref DataSubnetAZ2]]
+
+  NatPublicIpAZ1:
+    Description: NAT AZ1 public IP (egress address of app subnet AZ1)
+    Value: !Ref NatEipAZ1
+
+  NatPublicIpAZ2:
+    Description: NAT AZ2 public IP (egress address of app subnet AZ2)
+    Value: !Ref NatEipAZ2
+
+  DbEndpoint:
+    Description: PostgreSQL endpoint (follows failover)
+    Value: !GetAtt WikijsDb.Endpoint.Address
+
+  DbPort:
+    Description: PostgreSQL port
+    Value: !GetAtt WikijsDb.Endpoint.Port
+
+  DbSecretArn:
+    Description: Secret with the RDS-managed master credentials
+    Value: !GetAtt WikijsDb.MasterUserSecret.SecretArn
+
+  AdminSecretArn:
+    Description: Wiki.js admin password (login admin@example.com)
+    Value: !Ref WikijsAdminSecret
+
+  AppAsgName:
+    Description: Auto Scaling Group running Wiki.js
+    Value: !Ref WikijsAsg
+
+  NotifierSecretArn:
+    Description: Notifier destination secret (set after every deploy)
+    Value: !Ref NotifierSecret
+
+  NotifierFunctionName:
+    Description: Notifier Lambda (invoke directly to send a test message)
+    Value: !Ref NotifierFunction
+
+  AlertTopicArn:
+    Description: Alert topic (publish here to test the alert path)
+    Value: !Ref AlertTopic
