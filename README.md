@@ -6,7 +6,7 @@
 - [h3 Demoni](h3/h3.md)
 - [h4 Pizza Fantasia](h4/h4.md)
 - [h5 Gitar Hero](h5/h5.md)
-- [h6 --------]
+- [h6 Miniprojekti](h6/h6.md)
 
 ---
 
